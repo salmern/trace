@@ -14,8 +14,6 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
-from app.domain.models import EvidenceItem
-
 
 class TraceState(BaseModel):
     """Session state seeded when an incident event kicks off a run."""
@@ -36,11 +34,27 @@ class InvestigationContext(BaseModel):
     event_type: str
 
 
+class EvidenceDraft(BaseModel):
+    """JSON-safe evidence item returned by the LLM (output_schema).
+
+    Deliberately excludes datetimes: ADK parses the model's structured
+    response into this schema and re-serializes it with json.dumps, which
+    cannot handle datetime objects (``captured_at`` is stamped later on
+    persistence).
+    """
+
+    step: str
+    tool: str
+    transaction_id: str
+    summary: str
+    data: dict[str, Any] = Field(default_factory=dict)
+
+
 class InvestigationSummary(BaseModel):
     """What the investigator must return (output_schema) after gathering evidence."""
 
     transaction_id: str
-    evidence: list[EvidenceItem] = Field(default_factory=list)
+    evidence: list[EvidenceDraft] = Field(default_factory=list)
     tools_used: list[str] = Field(default_factory=list)
     notes: str = ""
 

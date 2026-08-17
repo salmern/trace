@@ -37,10 +37,11 @@ from app.agents.payloads import (
     TraceState,
     VerificationResult,
 )
+from app.agents.resilient_llm import ResilientLlm
 from app.agents.scripted_llm import ScriptedAnalyzerLlm, ScriptedInvestigatorLlm
 from app.config import Settings
 from app.domain.enums import AuditAction, IncidentStatus, InvestigationStatus, PolicyDecision
-from app.domain.models import Incident, Investigation
+from app.domain.models import EvidenceItem, Incident, Investigation
 from app.policies import SafetyPolicy
 from app.repositories.base import TraceStore
 from app.services.audit import AuditService
@@ -107,9 +108,16 @@ class TraceWorkflowBuilder:
     def _model(self, which: str) -> Any:
         mode = self.settings.effective_model_mode
         if mode == "gemini":
-            if which == "investigator":
-                return self.settings.gemini_model
-            return self.settings.gemini_model_complex
+            model = (
+                self.settings.gemini_model
+                if which == "investigator"
+                else self.settings.gemini_model_complex
+            )
+            # Wrap Gemini so a quota/5xx mid-run falls back to the
+            # deterministic scripted model instead of failing the whole
+            # investigation (live-demo resilience; non-transient errors
+            # still surface).
+            return ResilientLlm(model=model, role=which)
         if which == "investigator":
             return ScriptedInvestigatorLlm()
         return ScriptedAnalyzerLlm()
@@ -168,14 +176,27 @@ class TraceWorkflowBuilder:
         )
 
     def correlate_evidence(self, node_input: InvestigationSummary, ctx: Context) -> EvidenceCorrelation:
-        """Deterministically assemble tool results into correlated facts."""
-        facts = self._extract_facts(node_input)
-        correlation = EvidenceCorrelation(**facts)
+        """Deterministically assemble tool results into correlated facts.
+
+        Facts are re-read from the store (the tools' own source of truth)
+        rather than trusting the model's echo of what the tools returned -
+        facts come from tools, never from the model. The model's evidence
+        list is persisted (with timestamps stamped here) for the UI.
+        """
         inv = self._investigation(ctx)
         if inv:
-            for item in node_input.evidence:
+            for draft in node_input.evidence:
+                item = EvidenceItem(
+                    step=draft.step,
+                    tool=draft.tool,
+                    transaction_id=draft.transaction_id,
+                    summary=draft.summary,
+                    data=draft.data,
+                )
                 self.store.add_evidence(inv.investigation_id, item)
             self.store.update_investigation(inv)
+        facts = self._read_facts(node_input.transaction_id)
+        correlation = EvidenceCorrelation(**facts)
         self.audit.record(
             AuditAction.EVIDENCE_CORRELATED.value,
             resource_type="investigation",
@@ -448,27 +469,24 @@ class TraceWorkflowBuilder:
     # ------------------------------------------------------------------
     # facts extraction
     # ------------------------------------------------------------------
-    @staticmethod
-    def _extract_facts(summary: InvestigationSummary) -> dict[str, Any]:
-        data_by_tool: dict[str, dict[str, Any]] = {}
-        for item in summary.evidence:
-            data_by_tool.setdefault(item.tool, item.data or {})
-        tx = (data_by_tool.get("get_transaction") or {}).get("transaction") or {}
-        ledger = (data_by_tool.get("get_ledger_entry") or {}).get("ledger_entry") or {}
-        settlement = (data_by_tool.get("get_settlement") or {}).get("settlement") or {}
-        webhooks = (data_by_tool.get("get_webhook_events") or {}).get("webhook_events") or []
-        logs = (data_by_tool.get("search_logs") or {}).get("logs") or []
-        webhook_status = webhooks[0].get("status", "UNKNOWN") if webhooks else "UNKNOWN"
+    def _read_facts(self, tx_id: str) -> dict[str, Any]:
+        """Read the fact sheet deterministically from the store."""
+        tx = self.simulator.get_transaction(tx_id)
+        ledger = self.simulator.get_ledger_entry(tx_id)
+        settlement = self.simulator.get_settlement(tx_id)
+        webhooks = self.simulator.get_webhook_events(tx_id)
+        logs = self.simulator.search_logs(tx_id, limit=20)
+        webhook_status = webhooks[0].status if webhooks else "UNKNOWN"
         return {
-            "transaction_id": summary.transaction_id,
-            "payment_status": tx.get("payment_status", "UNKNOWN"),
-            "ledger_status": ledger.get("status", "UNKNOWN"),
-            "settlement_status": settlement.get("status", "UNKNOWN"),
-            "settlement_reason": settlement.get("failure_reason"),
-            "settlement_retryable": bool(settlement.get("retryable", False)),
-            "settlement_retry_count": settlement.get("retry_count", 0),
+            "transaction_id": tx_id,
+            "payment_status": tx.payment_status if tx else "UNKNOWN",
+            "ledger_status": ledger.status if ledger else "UNKNOWN",
+            "settlement_status": settlement.status if settlement else "UNKNOWN",
+            "settlement_reason": settlement.failure_reason if settlement else None,
+            "settlement_retryable": bool(settlement.retryable) if settlement else False,
+            "settlement_retry_count": settlement.retry_count if settlement else 0,
             "webhook_status": webhook_status,
-            "log_messages": [str(l.get("message", "")) for l in logs],
+            "log_messages": [str(l.message) for l in logs],
         }
 
     # ------------------------------------------------------------------
@@ -495,18 +513,17 @@ class TraceWorkflowBuilder:
             name="investigator",
             model=self._model("investigator"),
             instruction=INVESTIGATOR_INSTRUCTION,
+            # Read-only investigation tools ONLY. Remediation and
+            # verification tools are exercised by the deterministic
+            # workflow stages (execute_remediation, verify_outcome,
+            # finalize), never by the model - the LLM must not be able to
+            # act before the safety policy has been evaluated.
             tools=[
                 self.factory.get_transaction,
                 self.factory.get_ledger_entry,
                 self.factory.get_settlement,
                 self.factory.get_webhook_events,
                 self.factory.search_logs,
-                self.factory.get_incident,
-                self.factory.create_incident,
-                self.factory.update_incident,
-                self.factory.retry_settlement,
-                self.factory.verify_transaction_state,
-                self.factory.create_investigation_report,
             ],
             input_schema=InvestigationContext,
             output_schema=InvestigationSummary,
