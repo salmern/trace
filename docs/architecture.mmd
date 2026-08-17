@@ -1,0 +1,25 @@
+flowchart TD
+    UI["TRACE Web UI<br/>React + TypeScript"] --> API["Cloud Run<br/>FastAPI + ADK 2"]
+    SIM["Payment Simulator<br/>(seeded, no real money)"] -->|"publish event"| PS["Google Pub/Sub<br/>trace-payment-events"]
+    PS -->|"push subscription"| API
+    API --> WF["TRACE Workflow (ADK 2 graph)"]
+    WF --> LOAD["load_incident<br/>(deterministic)"]
+    WF --> INV["investigator<br/>Gemini 3.5 Flash<br/>autonomous tool routing"]
+    WF --> CORR["correlate_evidence<br/>(deterministic)"]
+    WF --> AN["analyzer<br/>Gemini<br/>root cause + confidence"]
+    WF --> POL["evaluate_policy<br/>8 deterministic safety gates"]
+    LOAD --> INV --> CORR --> AN --> POL
+    POL --> ROUTE{decision_router}
+    ROUTE -->|APPROVED| EXEC["execute_remediation<br/>retry_settlement (idempotent)"]
+    ROUTE -->|HUMAN_APPROVAL_REQUIRED| HITL["request_human_approval<br/>dashboard approve flow"]
+    ROUTE -->|DENIED| DENY["deny_remediation"]
+    EXEC --> ER{execution_router}
+    ER -->|VERIFY| VER["verify_outcome<br/>settlement + ledger"]
+    ER -->|FAILED| FF["finalize_failed<br/>REMEDIATION_FAILED"]
+    VER --> FIN["finalize<br/>INCIDENT_RESOLVED + report"]
+    INV -.->|"get_transaction / get_ledger_entry / get_settlement / get_webhook_events / search_logs"| SIM
+    EXEC -->|"retry_settlement"| SIM
+    VER -->|"verify_transaction_state"| SIM
+    API --> FS[("Firestore<br/>transactions · ledger · settlements<br/>webhooks · logs · incidents<br/>investigations · evidence · actions<br/>agent_runs · events · audit_logs")]
+    WF -.->|"audit + timeline + state"| FS
+    FS --> UI

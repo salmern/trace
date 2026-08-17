@@ -1,0 +1,77 @@
+# Cloud Run service definition for TRACE.
+# Replace PROJECT_ID and REGION before applying, or use infrastructure/scripts/setup.sh
+# which performs the same steps via gcloud.
+#
+# Cost posture: minScale 0 (scale to zero), maxScale 2, 512Mi memory.
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: trace
+  namespace: "PROJECT_ID"
+  labels:
+    app: trace
+spec:
+  template:
+    metadata:
+      annotations:
+        autoscaling.knative.dev/minScale: "0"
+        autoscaling.knative.dev/maxScale: "2"
+        run.googleapis.com/cpu-throttling: "true"
+    spec:
+      containerConcurrency: 80
+      timeoutSeconds: 300
+      serviceAccountName: trace-runtime
+      containers:
+        - name: trace
+          image: gcr.io/PROJECT_ID/trace:latest
+          ports:
+            - containerPort: 8080
+          env:
+            - name: TRACE_STORAGE
+              value: "firestore"
+            - name: TRACE_EVENT_BUS
+              value: "pubsub"
+            - name: TRACE_GOOGLE_CLOUD_PROJECT
+              value: "PROJECT_ID"
+            - name: TRACE_MODEL_MODE
+              value: "auto"
+            - name: TRACE_GEMINI_MODEL
+              value: "gemini-3.5-flash"
+            - name: TRACE_GEMINI_MODEL_COMPLEX
+              value: "gemini-3.5-flash"
+            - name: TRACE_TOPIC
+              value: "trace-payment-events"
+            - name: TRACE_SUBSCRIPTION
+              value: "trace-payment-events-sub"
+            - name: TRACE_MAX_RETRY_COUNT
+              value: "3"
+            - name: TRACE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: trace-secrets
+                  key: api-key
+            - name: TRACE_PUSH_AUTH_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: trace-secrets
+                  key: push-secret
+            - name: GOOGLE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: trace-secrets
+                  key: gemini-api-key
+          resources:
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: 8080
